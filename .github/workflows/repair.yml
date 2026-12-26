@@ -1,0 +1,26 @@
+name: Weekly gap repair
+
+on:
+  schedule:
+    - cron: "0 10 * * 0"      # Sundays 10:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ingestion             # shares the lock with daily ingestion
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m ingestion.backfill_gaps --days 90
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_WAREHOUSE_ID: ${{ secrets.DATABRICKS_WAREHOUSE_ID }}

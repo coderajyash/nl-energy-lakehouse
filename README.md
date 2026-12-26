@@ -140,6 +140,31 @@ into months.
 **Databricks free edition can't reach the internet freely.**
 So the download runs on GitHub Actions instead, and only uploads the files to Databricks.
 
+**The data source went down, and the job went silent.**
+From 22 November to 23 December 2026 the Databricks job was not triggered at all, and
+over Christmas the Energy-Charts API stopped answering. Three days of prices
+(20–21 November and 19 December) were never ingested. The missing-hours check caught
+the gap. I then added retries, checks and monitoring (see Reliability below), so short outages now heal
+themselves and a silent stop raises an alert.
+
+---
+
+## Reliability
+
+What the pipeline does when something breaks:
+
+| Failure | What happens |
+| --- | --- |
+| API slow or returning server errors | Up to 5 attempts with exponential backoff and jitter; connection timeout of 10 s so a dead host fails fast |
+| One source down | The other sources are still ingested; further calls to the dead source are skipped for that run; the run is marked failed |
+| Broken or empty response | Rejected before it reaches Databricks (shape and length checks) |
+| Missed days | Every run re-fetches the last few days; a weekly repair job finds days missing in silver and re-ingests them |
+| Old data | A freshness check fails the job when the newest price is more than 12 hours old |
+| Job stops being triggered | A daily watchdog on GitHub checks the Databricks job's last run and fails, which sends an email |
+| Anything at all | Every ingestion call is logged to `bronze.ingestion_runs`, every check result to `gold.dq_results` |
+
+What to do in each case is in [docs/RUNBOOK.md](docs/RUNBOOK.md).
+
 ---
 
 ## Data checks
@@ -147,11 +172,15 @@ So the download runs on GitHub Actions instead, and only uploads the files to Da
 The job stops if any of these finds a problem:
 
 - no hour appears twice
-- no hour is missing
 - every hour has a price
 - prices are between -500 and 4,000 EUR/MWh
 - no generation row appears twice
 - every power source is listed in `dim_source`
+- the newest price is less than 12 hours old
+
+One check only warns, so a historical gap does not block every future run:
+
+- no hour is missing between the first and the last hour
 
 ---
 
@@ -171,8 +200,9 @@ The job stops if any of these finds a problem:
 ## Folders
 
 ```text
-.github/workflows/   daily download (ingest.yml) and code checks (ci.yml)
-ingestion/           Python code that downloads and uploads the data
+.github/workflows/   daily download, weekly gap repair, daily watchdog, code checks
+ingestion/           Python code that downloads, validates and uploads the data
+ops/                 watchdog that checks the Databricks job is still running
 notebooks/           Databricks notebooks: bronze, silver, gold, tests
 sql/setup/           creates the schemas and tables
 sql/gold/            one SQL file per report table
