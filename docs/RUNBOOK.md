@@ -7,7 +7,7 @@ What to do when the pipeline reports a problem. Times are UTC.
 | Daily 13:30 | `ingest.yml`: download and land raw files | GitHub Actions |
 | Daily 14:45 | `nl-energy-daily-run`: bronze, silver, gold, tests | Databricks |
 | Daily 17:00 | `watchdog.yml`: has the Databricks job run in the last 30 h? | GitHub Actions |
-| Sunday 10:00 | `repair.yml`: find and re-ingest days missing in silver | GitHub Actions |
+| Sunday 10:00 | `repair.yml`: find and re-ingest days with missing prices or demand | GitHub Actions |
 
 ## Daily ingestion failed
 
@@ -30,7 +30,7 @@ Open the run, task **tests**. The failing check is marked `FAIL` with its bad ro
 - `price_within_bounds`: check the hour against energy-charts.info before widening the bounds.
 - Duplicates: should not happen; check `notebooks/02_silver` keys.
 
-`WARN` lines (missing hours) do not fail the job. Fix them with a backfill:
+`WARN` lines (missing hours or missing demand) do not fail the job. Fix them with a backfill:
 
 ```bash
 python -m ingestion.run --start <first missing day> --end <last missing day>

@@ -1,4 +1,4 @@
-"""Find days with missing prices in silver and re-ingest them.
+"""Find days with missing prices or demand in silver and re-ingest them.
 
 Runs weekly in GitHub Actions (repair.yml). Short outages are covered by the daily
 look-back; this catches longer ones once the source is back. Needs DATABRICKS_HOST,
@@ -24,9 +24,16 @@ have AS (
   FROM workspace.silver.price
   WHERE ts_ams >= date_sub(current_date(), {days} + 1)
   GROUP BY 1
+),
+have_load AS (
+  SELECT to_date(ts_ams) AS d, COUNT(DISTINCT date_trunc('HOUR', ts_utc)) AS hours
+  FROM workspace.silver.power
+  WHERE source = 'Load' AND ts_ams >= date_sub(current_date(), {days} + 1)
+  GROUP BY 1
 )
-SELECT CAST(days.d AS STRING) FROM days LEFT JOIN have USING (d)
-WHERE coalesce(have.hours, 0) < 23          -- 23 allows the spring clock change
+SELECT CAST(days.d AS STRING)
+FROM days LEFT JOIN have USING (d) LEFT JOIN have_load USING (d)
+WHERE least(coalesce(have.hours, 0), coalesce(have_load.hours, 0)) < 23   -- 23: spring clock change
 ORDER BY 1
 """
 
