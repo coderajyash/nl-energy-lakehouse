@@ -68,7 +68,7 @@ def land(log: RunLog, down: set, source: str, path: str, fetcher, validator, *ar
         except Exception as err:  # noqa: BLE001 - any other failure is recorded, not fatal
             call.update(status="failed", error=f"{err.__class__.__name__}: {err}")
             log.ok = False
-    print(f"{call['status'].upper():8} {path} {call['error']}")
+    print(f"{call['status'].upper():8} {path} {call['rows']} values {call['error']}")
     log.calls.append(call)
 
 

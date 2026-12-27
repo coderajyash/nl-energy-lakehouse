@@ -61,6 +61,14 @@ def test_validation_rejects_empty_and_mismatched_payloads():
         validate_power({"unix_seconds": [1, 2], "production_types": [{"name": "Solar", "data": [1]}]})
 
 
+def test_validation_counts_only_real_values():
+    assert validate_price({"unix_seconds": [1, 2, 3], "price": [3.0, None, 0.0]}) == 2
+    assert validate_power({"unix_seconds": [1, 2],
+                           "production_types": [{"name": "Load", "data": [5.0, None]}]}) == 1
+    with pytest.raises(InvalidPayload):
+        validate_price({"unix_seconds": [1, 2], "price": [None, None]})
+
+
 def test_one_source_down_does_not_stop_the_others(monkeypatch):
     uploaded = []
     monkeypatch.setattr(run, "upload_json", lambda path, payload: uploaded.append(path))

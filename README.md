@@ -7,8 +7,8 @@ in the Netherlands?**
 
 Every day the pipeline downloads Dutch electricity prices, how much power each source
 (wind, solar, gas and so on) produced, and the weather. It cleans the data on Databricks,
-checks it, and feeds a Power BI report. It has been running daily on data from
-1 January 2025, with no manual steps.
+checks it, and feeds a Power BI report. The data starts on 1 January 2025 and new data is
+loaded on a daily schedule. The one long interruption, in late 2026, is described below.
 
 ---
 
@@ -65,9 +65,9 @@ On the greenest days power cost about **37% less** than on the least green days.
 
 In simple steps:
 
-1. **19:00 IST**: a Python script on GitHub Actions downloads the latest data and saves
+1. **14:30 (Amsterdam, winter time)**: a Python script on GitHub Actions downloads the latest data and saves
    the files in Databricks, exactly as they came.
-2. **20:15 IST**: a Databricks job processes the files in four steps:
+2. **15:45**: a Databricks job processes the files in four steps:
    - **Bronze**: turns the raw files into rows
    - **Silver**: fixes data types and times, and removes duplicates
    - **Gold**: builds the tables the report uses
@@ -143,8 +143,8 @@ So the download runs on GitHub Actions instead, and only uploads the files to Da
 **The data source went down, and the job went silent.**
 From 22 November to 23 December 2026 the Databricks job was not triggered at all, and
 over Christmas the Energy-Charts API stopped answering. Three days of prices
-(20–21 November and 19 December) were never ingested. The missing-hours check caught
-the gap. I then added retries, checks and monitoring (see Reliability below), so short outages now heal
+(20–21 November and 19 December) were missing from my tables. The missing-hours check
+caught the gap. I then added retries, checks and monitoring (see Reliability below), so short outages now heal
 themselves and a silent stop raises an alert.
 
 ---
@@ -157,8 +157,8 @@ What the pipeline does when something breaks:
 | --- | --- |
 | API slow or returning server errors | Up to 5 attempts with exponential backoff and jitter; connection timeout of 10 s so a dead host fails fast |
 | One source down | The other sources are still ingested; further calls to the dead source are skipped for that run; the run is marked failed |
-| Broken or empty response | Rejected before it reaches Databricks (shape and length checks) |
-| Missed days | Every run re-fetches the last few days; a weekly repair job finds days missing in silver and re-ingests them |
+| Broken or empty response | Rejected before it reaches Databricks (shape, length and all-empty checks) |
+| Missed days | Every run re-fetches the last few days; a weekly repair job finds days with missing prices or demand in silver and re-ingests them |
 | Old data | A freshness check fails the job when the newest price is more than 12 hours old |
 | Job stops being triggered | A daily watchdog on GitHub checks the Databricks job's last run and fails, which sends an email |
 | Anything at all | Every ingestion call is logged to `bronze.ingestion_runs`, every check result to `gold.dq_results` |
@@ -178,9 +178,10 @@ The job stops if any of these finds a problem:
 - every power source is listed in `dim_source`
 - the newest price is less than 12 hours old
 
-One check only warns, so a historical gap does not block every future run:
+Two checks only warn, so a historical gap does not block every future run:
 
 - no hour is missing between the first and the last hour
+- no hour has a price but no demand
 
 ---
 
