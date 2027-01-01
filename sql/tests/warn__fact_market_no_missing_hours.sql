@@ -1,4 +1,3 @@
--- fact_market_no_missing_hours.sql
 WITH bounds AS (
   SELECT MIN(hour_utc) AS lo, MAX(hour_utc) AS hi FROM workspace.gold.fact_market_hourly
 ),

@@ -1,11 +1,3 @@
-"""Fail loudly if the Databricks job has stopped being triggered.
-
-A failed run sends an email. A run that never starts (paused schedule, blocked
-workspace) sends nothing, which is how the job went silent from 22 Nov to
-23 Dec 2026. This check runs on GitHub's side, outside Databricks, so it still works
-when Databricks does not. A failed workflow run makes GitHub email the owner.
-Needs DATABRICKS_HOST, DATABRICKS_TOKEN and DATABRICKS_JOB_ID.
-"""
 import os
 import sys
 from datetime import UTC, datetime
@@ -13,7 +5,7 @@ from itertools import islice
 
 from databricks.sdk import WorkspaceClient
 
-MAX_HOURS_WITHOUT_RUN = 30   # the job runs daily; 30 h allows for small delays
+MAX_HOURS_WITHOUT_RUN = 30
 
 
 def hours_since(epoch_ms: int, now: datetime) -> float:

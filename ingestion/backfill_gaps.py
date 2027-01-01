@@ -1,9 +1,3 @@
-"""Find days with missing prices or demand in silver and re-ingest them.
-
-Runs weekly in GitHub Actions (repair.yml). Short outages are covered by the daily
-look-back; this catches longer ones once the source is back. Needs DATABRICKS_HOST,
-DATABRICKS_TOKEN and DATABRICKS_WAREHOUSE_ID.
-"""
 import argparse
 import os
 import sys
@@ -12,6 +6,7 @@ from datetime import date, timedelta
 
 from databricks.sdk import WorkspaceClient
 
+from ingestion.report import publish_report
 from ingestion.run import ingest, write_run_log
 
 GAP_SQL = """
@@ -33,7 +28,7 @@ have_load AS (
 )
 SELECT CAST(days.d AS STRING)
 FROM days LEFT JOIN have USING (d) LEFT JOIN have_load USING (d)
-WHERE least(coalesce(have.hours, 0), coalesce(have_load.hours, 0)) < 23   -- 23: spring clock change
+WHERE least(coalesce(have.hours, 0), coalesce(have_load.hours, 0)) < 23
 ORDER BY 1
 """
 
@@ -45,7 +40,7 @@ def missing_days(days: int) -> list[date]:
         warehouse_id=os.environ["DATABRICKS_WAREHOUSE_ID"],
         wait_timeout="50s",
     )
-    while resp.status.state.value in ("PENDING", "RUNNING"):   # cold warehouse start
+    while resp.status.state.value in ("PENDING", "RUNNING"):
         time.sleep(5)
         resp = w.statement_execution.get_statement(resp.statement_id)
     if resp.status.state.value != "SUCCEEDED":
@@ -55,7 +50,6 @@ def missing_days(days: int) -> list[date]:
 
 
 def to_ranges(days: list[date]) -> list[tuple[date, date]]:
-    """Group dates into consecutive ranges: [1,2,3,7] -> [(1,3), (7,7)]."""
     ranges: list[tuple[date, date]] = []
     for d in sorted(days):
         if ranges and d == ranges[-1][1] + timedelta(days=1):
@@ -67,20 +61,24 @@ def to_ranges(days: list[date]) -> list[tuple[date, date]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--days", type=int, default=90, help="how far back to look")
+    parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--max-days", type=int, default=30)
     args = parser.parse_args()
 
-    gaps = to_ranges(missing_days(args.days))
-    if not gaps:
+    days = missing_days(args.days)
+    if not days:
         print("no gaps found")
         return
-    ok = True
-    for s, e in gaps:
+    print(f"{len(days)} incomplete days, repairing the newest {min(len(days), args.max_days)}")
+    down: set = set()
+    logs = []
+    for s, e in reversed(to_ranges(days[-args.max_days:])):
         print(f"backfilling {s} to {e}")
-        log = ingest(s, e, None, None)   # prices and generation; weather has its own lag
+        log = ingest(s, e, None, None, down)
         write_run_log(log)
-        ok &= log.ok
-    if not ok:
+        logs.append(log)
+    publish_report(logs)
+    if not all(log.ok for log in logs):
         sys.exit(1)
 
 

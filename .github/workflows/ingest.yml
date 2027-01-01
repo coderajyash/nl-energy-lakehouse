@@ -2,24 +2,35 @@ name: Daily ingestion
 
 on:
   schedule:
-    - cron: "30 13 * * *"     # every day at 13:30 UTC
-  workflow_dispatch:           # adds a manual "Run workflow" button
+    - cron: "37 13 * * *"
+    - cron: "37 18 * * *"
+  workflow_dispatch:
 
-concurrency:                   # never two ingestion runs at the same time
+permissions:
+  contents: read
+
+concurrency:
   group: ingestion
   cancel-in-progress: false
 
 jobs:
   ingest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30        # long enough for retries during an outage
+    timeout-minutes: 45
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m ingestion.run
+      - name: Ingest
+        id: ingest
+        run: python -m ingestion.run ${{ github.event_name == 'schedule' && '--if-incomplete' || '' }}
+      - name: Start the Databricks job
+        if: steps.ingest.outputs.landed == 'true'
+        run: python -m ops.trigger_job
         env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_JOB_ID: ${{ secrets.DATABRICKS_JOB_ID }}
