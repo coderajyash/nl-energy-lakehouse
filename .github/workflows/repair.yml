@@ -2,25 +2,36 @@ name: Weekly gap repair
 
 on:
   schedule:
-    - cron: "0 10 * * 0"      # Sundays 10:00 UTC
+    - cron: "7 10 * * 0"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ingestion             # shares the lock with daily ingestion
+  group: ingestion
   cancel-in-progress: false
 
 jobs:
   repair:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m ingestion.backfill_gaps --days 90
+      - name: Repair
+        id: repair
+        run: python -m ingestion.backfill_gaps --days 90 --max-days 30
         env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
           DATABRICKS_WAREHOUSE_ID: ${{ secrets.DATABRICKS_WAREHOUSE_ID }}
+      - name: Start the Databricks job
+        if: steps.repair.outputs.landed == 'true'
+        run: python -m ops.trigger_job
+        env:
+          DATABRICKS_JOB_ID: ${{ secrets.DATABRICKS_JOB_ID }}

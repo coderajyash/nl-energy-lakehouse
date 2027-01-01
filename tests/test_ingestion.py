@@ -1,35 +1,217 @@
-from datetime import date
+from datetime import date, timedelta
+from types import SimpleNamespace
 
-from ingestion import http_client
-from ingestion.run import month_ranges
+import pytest
 
+from ingestion import backfill_gaps, run, smard
+from ingestion.backfill_gaps import to_ranges
+from ingestion.http_client import SourceUnavailable
+from ingestion.report import publish_report
+from ingestion.validate import (
+    InvalidPayload,
+    validate_power,
+    validate_price,
+    validate_smard,
+)
+from ops import trigger_job
 
-def test_month_ranges_split_on_month_boundary():
-    assert list(month_ranges(date(2025, 1, 30), date(2025, 2, 2))) == [
-        (date(2025, 1, 30), date(2025, 1, 31)),
-        (date(2025, 2, 1), date(2025, 2, 2)),
-    ]
-
-
-def test_month_ranges_single_day():
-    assert list(month_ranges(date(2025, 3, 5), date(2025, 3, 5))) == [
-        (date(2025, 3, 5), date(2025, 3, 5))
-    ]
-
-
-class FakeResponse:
-    def __init__(self, status, body=None):
-        self.status_code, self._body, self.headers = status, body, {"Retry-After": "0"}
-
-    def json(self):
-        return self._body
-
-    def raise_for_status(self):
-        pass
+TODAY = date(2026, 12, 30)
+TOMORROW = TODAY + timedelta(days=1)
+START = TODAY - timedelta(days=2)
 
 
-def test_fetch_retries_after_rate_limit(monkeypatch):
-    responses = iter([FakeResponse(429), FakeResponse(200, {"ok": True})])
-    monkeypatch.setattr(http_client.requests, "get", lambda *a, **k: next(responses))
-    monkeypatch.setattr(http_client.time, "sleep", lambda s: None)
-    assert http_client.fetch("https://example.test", {}) == {"ok": True}
+def unavailable(*args):
+    raise SourceUnavailable("HTTP 504")
+
+
+def quarters(day):
+    first = smard.midnight_ms(day) // 1000
+    last = smard.midnight_ms(day + timedelta(days=1)) // 1000
+    return list(range(first, last, 900))
+
+
+def price_payload(start, end):
+    ts = quarters(start)
+    return {"unix_seconds": ts, "price": [50.0] * len(ts)}
+
+
+def power_payload(start, end):
+    ts = quarters(start)
+    return {"unix_seconds": ts, "production_types": [{"name": "Load", "data": [9000.0] * len(ts)}]}
+
+
+def smard_payload(published_until):
+    days = run.days_between(date(2026, 12, 28), date(2027, 1, 3))
+    return {"series": [[ts * 1000, 50.0 if day <= published_until else None]
+                       for day in days for ts in quarters(day)]}
+
+
+@pytest.fixture
+def uploads(monkeypatch):
+    stored = {}
+    hourly = {"time": ["2026-12-20T00:00"], "temperature_2m": [5.0],
+              "wind_speed_10m": [10.0], "shortwave_radiation": [0.0]}
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    monkeypatch.setattr(run, "market_today", lambda: TODAY)
+    monkeypatch.setattr(run, "upload_json", stored.__setitem__)
+    monkeypatch.setattr(run.energy_charts, "get_price", price_payload)
+    monkeypatch.setattr(run.energy_charts, "get_power", power_payload)
+    monkeypatch.setattr(run.open_meteo, "get_weather", lambda *a: {"hourly": hourly})
+    monkeypatch.setattr(run.smard, "get_week_starts",
+                        lambda s, e: [smard.midnight_ms(date(2026, 12, 28))])
+    monkeypatch.setattr(run.smard, "get_week", lambda week: smard_payload(TOMORROW))
+    return stored
+
+
+def ingest():
+    return run.ingest(START, TOMORROW, date(2026, 12, 20), date(2026, 12, 25))
+
+
+def test_healthy_run_is_ok_and_complete(uploads):
+    log = ingest()
+    assert (log.status, log.ok, log.complete) == ("ok", True, True)
+    assert "price/2026-12-30_2026-12-30.json" in uploads
+    assert "power/2026-12-31_2026-12-31.json" not in uploads
+
+
+def test_energy_charts_outage_is_degraded_because_smard_has_prices(uploads, monkeypatch):
+    monkeypatch.setattr(run.energy_charts, "get_price", unavailable)
+    monkeypatch.setattr(run.energy_charts, "get_power", lambda *a: pytest.fail("must be skipped"))
+    log = ingest()
+    assert (log.status, log.ok, log.complete) == ("degraded", True, False)
+    assert log.missing_price_days == []
+    assert sorted(path.split("/")[0] for path in uploads) == ["price_smard", "weather"]
+
+
+def test_smard_outage_is_degraded_because_energy_charts_has_prices(uploads, monkeypatch):
+    monkeypatch.setattr(run.smard, "get_week_starts", unavailable)
+    log = ingest()
+    assert (log.status, log.ok) == ("degraded", True)
+
+
+def test_outage_of_both_price_sources_fails(uploads, monkeypatch):
+    monkeypatch.setattr(run.energy_charts, "get_price", unavailable)
+    monkeypatch.setattr(run.smard, "get_week_starts", unavailable)
+    log = ingest()
+    assert (log.status, log.ok) == ("failed", False)
+    assert log.missing_price_days == ["2026-12-28", "2026-12-29", "2026-12-30"]
+
+
+def test_one_missing_hour_fails_when_no_source_has_it(uploads, monkeypatch):
+    def with_gap(payload):
+        payload["price"][:4] = [None] * 4
+        return payload
+    monkeypatch.setattr(run.energy_charts, "get_price", lambda s, e: with_gap(price_payload(s, e)))
+    monkeypatch.setattr(run.smard, "get_week_starts", unavailable)
+    assert ingest().status == "failed"
+
+
+def test_unpublished_tomorrow_is_pending_not_failed(uploads, monkeypatch):
+    monkeypatch.setattr(run.smard, "get_week", lambda week: smard_payload(TODAY))
+    monkeypatch.setattr(run.energy_charts, "get_price", lambda s, e: (
+        {"unix_seconds": [], "price": []} if s == TOMORROW else price_payload(s, e)))
+    log = ingest()
+    assert (log.status, log.ok, log.complete) == ("ok", True, False)
+    assert "pending" in [c["status"] for c in log.calls]
+
+
+def test_failed_upload_is_reported_as_missing_prices(uploads, monkeypatch):
+    def denied(path, payload):
+        raise PermissionError("token expired")
+    monkeypatch.setattr(run, "upload_json", denied)
+    log = ingest()
+    assert log.status == "failed"
+    assert "token expired" in log.calls[0]["error"]
+
+
+def test_second_daily_run_only_skips_a_complete_window(monkeypatch):
+    last = {"complete": True, "window_end": "2026-12-31"}
+    monkeypatch.setattr(run, "read_latest_json", lambda folder: last)
+    assert run.already_complete(TOMORROW)
+    assert not run.already_complete(TOMORROW + timedelta(days=1))
+    last["complete"] = False
+    assert not run.already_complete(TOMORROW)
+    monkeypatch.setattr(run, "read_latest_json", unavailable)
+    assert not run.already_complete(TOMORROW)
+
+
+def test_clock_changes_have_23_and_25_hours():
+    assert len(run.hours_of_day(date(2026, 3, 29))) == 23
+    assert len(run.hours_of_day(date(2026, 10, 25))) == 25
+
+
+def test_smard_weeks_cover_the_window(monkeypatch):
+    weeks = [smard.midnight_ms(date(2026, 12, d)) for d in (14, 21, 28)]
+    monkeypatch.setattr(smard, "fetch", lambda url, params: {"timestamps": weeks})
+    assert smard.get_week_starts(date(2026, 12, 27), date(2026, 12, 28)) == weeks[1:]
+    assert smard.get_week_starts(date(2026, 12, 20), date(2026, 12, 20)) == weeks[:1]
+    assert smard.get_week_starts(date(2026, 12, 31), date(2027, 1, 5)) == weeks[2:]
+
+
+def test_validation_rejects_broken_payloads():
+    for payload in ({}, {"unix_seconds": [], "price": []},
+                    {"unix_seconds": [1, 2], "price": [1.0]},
+                    {"unix_seconds": [1, 1], "price": [1.0, 2.0]},
+                    {"unix_seconds": [1, 2], "price": [None, None]}):
+        with pytest.raises(InvalidPayload):
+            validate_price(payload)
+    for payload in ({}, {"series": []}, {"series": [[1, None]]}, {"series": [[1]]},
+                    {"series": [[1, 2.0], [1, 3.0]]}):
+        with pytest.raises(InvalidPayload):
+            validate_smard(payload)
+    with pytest.raises(InvalidPayload):
+        validate_power({"unix_seconds": [1, 2],
+                        "production_types": [{"name": "Solar", "data": [1]}]})
+
+
+def test_validation_counts_only_real_values():
+    assert validate_price({"unix_seconds": [1, 2, 3], "price": [3.0, None, 0.0]}) == 2
+    assert validate_smard({"series": [[1, 3.0], [2, None]]}) == 1
+
+
+def test_to_ranges_groups_consecutive_days():
+    d = date.fromisoformat
+    days = [d("2026-11-20"), d("2026-11-21"), d("2026-12-19")]
+    assert to_ranges(days) == [(d("2026-11-20"), d("2026-11-21")),
+                               (d("2026-12-19"), d("2026-12-19"))]
+
+
+def test_repair_is_limited_to_the_newest_days_and_shares_outage_state(monkeypatch):
+    days = [date(2026, 12, d) for d in (1, 5, 6, 10)]
+    seen, states = [], []
+
+    def fake_ingest(start, end, w_start, w_end, down):
+        seen.append((start, end))
+        states.append(down)
+        return SimpleNamespace(ok=True, status="ok", calls=[], missing_price_days=[])
+    monkeypatch.setattr(backfill_gaps, "missing_days", lambda n: days)
+    monkeypatch.setattr(backfill_gaps, "ingest", fake_ingest)
+    monkeypatch.setattr(backfill_gaps, "write_run_log", lambda log: None)
+    monkeypatch.setattr("sys.argv", ["backfill_gaps", "--max-days", "3"])
+    backfill_gaps.main()
+    assert seen == [(days[3], days[3]), (days[1], days[2])]
+    assert states[0] is states[1]
+
+
+def test_report_writes_github_output_and_summary(uploads, monkeypatch, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.setattr(run.energy_charts, "get_price", unavailable)
+    publish_report([ingest()])
+    assert (tmp_path / "output").read_text() == "landed=true\n"
+    assert "degraded" in (tmp_path / "summary").read_text()
+
+
+def test_trigger_starts_the_job_once_per_github_attempt(monkeypatch):
+    calls = []
+
+    def run_now(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(response=SimpleNamespace(run_id=7))
+    monkeypatch.setattr(trigger_job, "WorkspaceClient",
+                        lambda: SimpleNamespace(jobs=SimpleNamespace(run_now=run_now)))
+    monkeypatch.setenv("DATABRICKS_JOB_ID", "42")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1001")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    trigger_job.main()
+    assert calls == [{"job_id": 42, "idempotency_token": "github-1001-2"}]

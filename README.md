@@ -2,15 +2,12 @@
 
 [![CI](https://github.com/coderajyash/nl-energy-lakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/coderajyash/nl-energy-lakehouse/actions/workflows/ci.yml)
 
-I built this project to answer one question: **what makes electricity cheap or expensive
-in the Netherlands?**
+I built this project to answer one question: **what makes electricity cheap or expensive in
+the Netherlands?**
 
-Every day the pipeline downloads Dutch electricity prices, how much power each source
-(wind, solar, gas and so on) produced, and the weather. It cleans the data on Databricks,
-checks it, and feeds a Power BI report. The data starts on 1 January 2025 and new data is
-loaded on a daily schedule. The one long interruption, in late 2026, is described below.
-
----
+Every day it downloads Dutch electricity prices, the power produced by each source, and the
+weather. Databricks cleans and checks the data, and a Power BI report reads the result. The
+data starts on 1 January 2025.
 
 ## What I found
 
@@ -57,176 +54,172 @@ sources:
 
 On the greenest days power cost about **37% less** than on the least green days.
 
----
-
 ## How it works
 
-![Flow of the project](docs/project_flow.png)
+```mermaid
+flowchart LR
+    EC[Energy-Charts] --> GH
+    SM[SMARD] --> GH
+    OM[Open-Meteo] --> GH
+    GH[GitHub Actions<br/>download and validate] --> LV
+    subgraph Databricks
+        LV[(Landing volume)] --> B[Bronze] --> S[Silver] --> G[Gold] --> T[Tests]
+    end
+    G --> BI[Power BI]
+```
 
-In simple steps:
-
-1. **14:30 (Amsterdam, winter time)**: a Python script on GitHub Actions downloads the latest data and saves
-   the files in Databricks, exactly as they came.
-2. **15:45**: a Databricks job processes the files in four steps:
-   - **Bronze**: turns the raw files into rows
-   - **Silver**: fixes data types and times, and removes duplicates
-   - **Gold**: builds the tables the report uses
-   - **Checks**: six tests stop the job if something looks wrong
-3. **Power BI** reads the gold tables and shows the report.
-
-If any step fails, I get an email.
+1. GitHub Actions runs the download at 13:37 UTC. Each response is validated and saved in
+   Databricks exactly as it came. If something was missing, a second run at 18:37 UTC tries
+   again.
+2. When the download finishes, GitHub starts the Databricks job:
+   - **Bronze** turns the raw files into rows.
+   - **Silver** fixes types and time zones, removes duplicates and picks the price source.
+   - **Gold** builds the tables for the report.
+   - **Tests** checks the result and fails the job if something is wrong.
+3. Power BI reads the gold tables.
 
 ![Databricks job runs](docs/pipeline_run.png)
 
-### Tools
+The download runs on GitHub because Databricks Free Edition limits outbound internet access.
 
-- **Python** to download the data
-- **Databricks** (free edition) with **PySpark**, **SQL** and **Delta tables** to process it
-- **GitHub Actions** to run the download every day and to test my code on every change
-- **Power BI** for the report
+### Data sources
 
-### Data used
-
-| Source | What | How often it Updates |
+| Source | Data | Resolution |
 | --- | --- | --- |
-| [Energy-Charts](https://api.energy-charts.info) | Electricity prices for the Netherlands | Every 15 minutes |
-| [Energy-Charts](https://api.energy-charts.info) | Power produced by each source, and total demand | Every 15 minutes |
-| [Open-Meteo](https://open-meteo.com) | Temperature, wind and sunlight at De Bilt | Every hour |
+| [Energy-Charts](https://api.energy-charts.info) | Prices, generation per source, demand | 15 minutes |
+| [SMARD](https://www.smard.de) | Prices, as a backup and a cross-check | 15 minutes |
+| [Open-Meteo](https://open-meteo.com) | Temperature, wind and sunlight at De Bilt | 1 hour |
 
-Both are free and need no API key.
+All three are free and need no API key.
 
----
-
-## The report tables
-
-The gold layer is a small star schema: two tables of numbers in the middle, three
-lookup tables around them.
+### Gold tables
 
 ![Power BI data model](powerbi/screenshots/model_view.png)
 
-| Table | One row is... |
+| Table | One row is |
 | --- | --- |
-| `fact_market_hourly` | one hour: price, demand and weather |
+| `fact_market_hourly` | one hour, with price, price source, demand and weather |
 | `fact_generation_hourly` | one hour for one power source |
 | `dim_date` | one day |
-| `dim_time` | one hour of the day (00:00 to 23:00) |
+| `dim_time` | one hour of the day |
 | `dim_source` | one power source, and whether it is renewable |
 
-Size on 13 November 2026: about 16,000 hourly rows of prices and 147,000 rows of
-generation, built from 915,000 rows of 15-minute generation data.
+On 13 November 2026 this was about 16,000 hours of prices and 147,000 rows of generation,
+built from 915,000 rows of 15-minute data.
 
----
+## When something goes wrong
 
-## Problems I encountered and solved in completing the project
-
-
-**The clock change.**
-On 26 October 2025 the clocks in the Netherlands went back an hour, so 02:00–02:45 local
-time happened twice. If I had used local time as the key, four prices would have been
-overwritten. I store everything in UTC, which never repeats, and keep local time in a
-separate column for the report.
-
-**A test caught real missing data.**
-One of my checks makes sure every power source is known. On its first run it failed: the
-data also contained "Renewable share of load", "Renewable share of generation" and
-"Cross border electricity trading". These are not power plants, so I marked them as
-non-generation to keep them out of the totals.
-
-**The API limits how often you can call it.**
-Energy-Charts allows about two requests per minute. My script waits when the API says
-"too many requests", retries when the server has a problem, and splits long date ranges
-into months.
-
-**Databricks free edition can't reach the internet freely.**
-So the download runs on GitHub Actions instead, and only uploads the files to Databricks.
-
-**The data source went down, and the job went silent.**
-From 22 November to 23 December 2026 the Databricks job was not triggered at all, and
-over Christmas the Energy-Charts API stopped answering. Three days of prices
-(20–21 November and 19 December) were missing from my tables. The missing-hours check
-caught the gap. I then added retries, checks and monitoring (see Reliability below), so short outages now heal
-themselves and a silent stop raises an alert.
-
----
-
-## Reliability
-
-What the pipeline does when something breaks:
-
-| Failure | What happens |
+| Problem | What happens |
 | --- | --- |
-| API slow or returning server errors | Up to 5 attempts with exponential backoff and jitter; connection timeout of 10 s so a dead host fails fast |
-| One source down | The other sources are still ingested; further calls to the dead source are skipped for that run; the run is marked failed |
-| Broken or empty response | Rejected before it reaches Databricks (shape, length and all-empty checks) |
-| Missed days | Every run re-fetches the last few days; a weekly repair job finds days with missing prices or demand in silver and re-ingests them |
-| Old data | A freshness check fails the job when the newest price is more than 12 hours old |
-| Job stops being triggered | A daily watchdog on GitHub checks the Databricks job's last run and fails, which sends an email |
-| Anything at all | Every ingestion call is logged to `bronze.ingestion_runs`, every check result to `gold.dq_results` |
+| A source is slow or returns errors | Five attempts with growing pauses, one day per request |
+| Energy-Charts is down | Prices come from SMARD; demand and generation are filled in later |
+| Both price sources are down | The run fails and lists the days without prices |
+| A response is empty or malformed | It is rejected before it reaches Databricks |
+| A day was missed | Each run reloads the last few days, and a weekly job repairs older gaps |
+| The Databricks job stops starting | A daily watchdog on GitHub fails |
 
-What to do in each case is in [docs/RUNBOOK.md](docs/RUNBOOK.md).
+Failed runs send me an email. Every download is logged in `bronze.ingestion_runs` and every
+test result in `gold.dq_results`. The [runbook](docs/RUNBOOK.md) explains what to do in each
+case.
 
----
+### Data tests
 
-## Data checks
+These fail the job:
 
-The job stops if any of these finds a problem:
+- duplicate hours in either fact table
+- an hour without a price, or a price outside -500 to 4,000 EUR/MWh
+- a power source that is not in `dim_source`
+- old data: prices over 12 hours, backup prices over 3 days, demand over 7 days or weather
+  over 12 days
 
-- no hour appears twice
-- every hour has a price
-- prices are between -500 and 4,000 EUR/MWh
-- no generation row appears twice
-- every power source is listed in `dim_source`
-- the newest price is less than 12 hours old
+These only warn:
 
-Two checks only warn, so a historical gap does not block every future run:
+- missing hours, or hours without demand
+- prices from the last 7 days that came from the backup
+- prices that differ by more than 0.05 EUR/MWh between the two sources
 
-- no hour is missing between the first and the last hour
-- no hour has a price but no demand
+## Problems I ran into
 
----
+### The clock change
+
+On 26 October 2025 the clocks went back, so 02:00 to 02:45 happened twice. With local time
+as the key, four prices would have been overwritten. I use UTC as the key and keep local
+time in its own column.
+
+### Values that were not power plants
+
+The test for unknown sources failed on its first run. The data also contained "Renewable
+share of load", "Renewable share of generation" and "Cross border electricity trading". I
+marked them as non-generation so they stay out of the totals.
+
+### A job that stopped without telling me
+
+From 22 November to 23 December 2026 the Databricks job did not start at all. A job that
+never starts sends no failure email, so I added the watchdog, which runs outside Databricks.
+
+### Depending on one source
+
+Energy-Charts went down twice in late December 2026. After the first outage I added retries
+and gap repair. During the second it stayed down longer than any retry could cover, so I
+added SMARD. Both sources now load every day, which keeps the backup tested and lets me
+compare the two.
 
 ## Known limitations
 
-- **Solar seems too low in the source data.** In October 2026 it shows only 23 GWh of
-  solar, against 2,533 GWh of gas and 2,109 GWh of wind. The overall renewable share
-  comes out at about 20%, which looks too low for the Netherlands. I haven't found the
-  cause yet, so I use the renewable share to compare days with each other, not as an
-  exact figure.
-- **Weather comes from one place** (De Bilt) and arrives about five days late.
-- **The Power BI report is a desktop file**, so it updates when I press refresh, not
-  automatically.
+- Solar looks too low in the source data: 23 GWh in October 2026, against 2,533 GWh of gas
+  and 2,109 GWh of wind. I have not found the cause, so I use the renewable share only to
+  compare days with each other.
+- Demand and generation have no backup source.
+- Weather comes from one station and arrives about five days late.
+- The Power BI report is a desktop file and has to be refreshed by hand.
 
----
+## Running it yourself
 
-## Folders
+You need Python 3.12 and a Databricks workspace. Free Edition is enough.
 
-```text
-.github/workflows/   daily download, weekly gap repair, daily watchdog, code checks
-ingestion/           Python code that downloads, validates and uploads the data
-ops/                 watchdog that checks the Databricks job is still running
-notebooks/           Databricks notebooks: bronze, silver, gold, tests
-sql/setup/           creates the schemas and tables
-sql/gold/            one SQL file per report table
-sql/tests/           one SQL file per data check
-tests/               tests for the Python code
-samples/             example API responses
-powerbi/             report file and screenshots
-docs/                images for this README
+1. Clone this repo into Databricks as a Git folder and run the two files in `sql/setup`.
+2. Create a job that runs the four notebooks in order. Set the job parameter `repo_root` to
+   the path of the Git folder.
+3. Add these GitHub Actions secrets: `DATABRICKS_HOST`, `DATABRICKS_TOKEN`,
+   `DATABRICKS_WAREHOUSE_ID` and `DATABRICKS_JOB_ID`.
+4. Start the **Daily ingestion** workflow.
+
+To load history, set `DATABRICKS_HOST` and `DATABRICKS_TOKEN` locally and choose the dates:
+
+```bash
+pip install -r requirements.txt
+python -m ingestion.run --start 2026-12-01 --end 2026-12-31
 ```
 
----
+To check the code:
 
+```bash
+ruff check .
+pytest
+```
 
-## What's next
+## Project structure
 
-- Move the gold tables to **dbt**
-- Find out why solar is so low and fix it
-- Use more weather stations, including one at sea
-- Add a simple forecast of tomorrow's price
+```text
+.github/workflows/   ingestion, gap repair, watchdog and CI
+ingestion/           download, validation and upload
+ops/                 job trigger and watchdog
+notebooks/           bronze, silver, gold and tests
+sql/                 setup, gold tables and data tests
+tests/               unit tests
+powerbi/             report and screenshots
+docs/                runbook and images
+```
 
----
+## Next steps
+
+- Move the gold tables to dbt
+- Find out why solar is so low
+- Add more weather stations, including one at sea
+- Forecast tomorrow's price
 
 ## Credits
 
-Electricity data from [Energy-Charts](https://energy-charts.info) (Fraunhofer ISE).
-Weather data from [Open-Meteo](https://open-meteo.com).
+Electricity data: [Energy-Charts](https://energy-charts.info) (Fraunhofer ISE) and
+Bundesnetzagentur | [SMARD.de](https://www.smard.de) (CC BY 4.0).
+Weather data: [Open-Meteo](https://open-meteo.com).

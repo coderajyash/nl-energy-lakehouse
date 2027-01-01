@@ -2,7 +2,7 @@ name: Pipeline watchdog
 
 on:
   schedule:
-    - cron: "0 17 * * *"      # daily 17:00 UTC, after the Databricks job
+    - cron: "0 17 * * *"
   workflow_dispatch:
 
 jobs:
