@@ -2,6 +2,7 @@ import io
 import json
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import NotFound
 
 VOLUME = "/Volumes/workspace/bronze/landing"
 _client = None
@@ -18,6 +19,13 @@ def upload_json(relative_path: str, payload: dict) -> None:
     data = io.BytesIO(json.dumps(payload).encode("utf-8"))
     client().files.upload(f"{VOLUME}/{relative_path}", data, overwrite=True)
     print(f"uploaded {relative_path}")
+
+
+def read_json(relative_path: str) -> dict | None:
+    try:
+        return json.loads(client().files.download(f"{VOLUME}/{relative_path}").contents.read())
+    except NotFound:
+        return None
 
 
 def read_latest_json(folder: str) -> dict | None:
