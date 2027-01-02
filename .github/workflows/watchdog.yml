@@ -2,8 +2,11 @@ name: Pipeline watchdog
 
 on:
   schedule:
-    - cron: "0 17 * * *"
+    - cron: "23 17 * * *"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   watchdog:
@@ -14,6 +17,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install -r requirements.txt
       - run: python -m ops.watchdog
         env:

@@ -69,8 +69,8 @@ flowchart LR
 ```
 
 1. GitHub Actions runs the download at 13:37 UTC. Each response is validated and saved in
-   Databricks exactly as it came. If something was missing, a second run at 18:37 UTC tries
-   again.
+   Databricks exactly as it came. If something was missing, it tries again at 18:37 and
+   05:37 UTC.
 2. When the download finishes, GitHub starts the Databricks job:
    - **Bronze** turns the raw files into rows.
    - **Silver** fixes types and time zones, removes duplicates and picks the price source.
@@ -112,11 +112,15 @@ built from 915,000 rows of 15-minute data.
 | Problem | What happens |
 | --- | --- |
 | A source is slow or returns errors | Five attempts with growing pauses, one day per request |
+| One day or one endpoint keeps failing | The other days and endpoints still load |
+| A source is down for two days in a row | It is paused and tried every fifth day; the rest keeps running daily |
+| A source hangs for a long time | New downloads stop after 30 minutes and the next run continues |
 | Energy-Charts is down | Prices come from SMARD; demand and generation are filled in later |
-| Both price sources are down | The run fails and lists the days without prices |
+| Both price sources are down | The run fails and lists the days without prices, but Databricks still processes what arrived |
 | A response is empty or malformed | It is rejected before it reaches Databricks |
-| A day was missed | Each run reloads the last few days, and a weekly job repairs older gaps |
-| The Databricks job stops starting | A daily watchdog on GitHub fails |
+| A landed file is damaged | Bronze sets it aside and loads the rest, then the tests fail and name the file |
+| A day was missed | Each run reloads the last few days, and a weekly job repairs gaps in prices, demand and weather |
+| The Databricks job stops starting or keeps failing | A daily watchdog on GitHub fails |
 
 Failed runs send me an email. Every download is logged in `bronze.ingestion_runs` and every
 test result in `gold.dq_results`. The [runbook](docs/RUNBOOK.md) explains what to do in each
@@ -129,12 +133,13 @@ These fail the job:
 - duplicate hours in either fact table
 - an hour without a price, or a price outside -500 to 4,000 EUR/MWh
 - a power source that is not in `dim_source`
+- a landed file that could not be read
 - old data: prices over 12 hours, backup prices over 3 days, demand over 7 days or weather
   over 12 days
 
 These only warn:
 
-- missing hours, or hours without demand
+- missing hours, or hours without demand or weather
 - prices from the last 7 days that came from the backup
 - prices that differ by more than 0.05 EUR/MWh between the two sources
 
@@ -164,6 +169,12 @@ and gap repair. During the second it stayed down longer than any retry could cov
 added SMARD. Both sources now load every day, which keeps the backup tested and lets me
 compare the two.
 
+### One failed day that blocked the rest
+
+On 2 January 2027 a delayed run asked for the next day's prices before they were published,
+got an error and skipped every other day. I now request tomorrow only after publication, track
+prices and generation separately, and give up on an endpoint after two failures in a row.
+
 ## Known limitations
 
 - Solar looks too low in the source data: 23 GWh in October 2026, against 2,533 GWh of gas
@@ -171,6 +182,7 @@ compare the two.
   compare days with each other.
 - Demand and generation have no backup source.
 - Weather comes from one station and arrives about five days late.
+- New gold tables are visible before the data tests have run.
 - The Power BI report is a desktop file and has to be refreshed by hand.
 
 ## Running it yourself
@@ -194,6 +206,7 @@ python -m ingestion.run --start 2026-12-01 --end 2026-12-31
 To check the code:
 
 ```bash
+pip install -r requirements-dev.txt
 ruff check .
 pytest
 ```

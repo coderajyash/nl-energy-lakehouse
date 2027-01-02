@@ -2,6 +2,7 @@ name: Daily ingestion
 
 on:
   schedule:
+    - cron: "37 5 * * *"
     - cron: "37 13 * * *"
     - cron: "37 18 * * *"
   workflow_dispatch:
@@ -25,12 +26,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install -r requirements.txt
       - name: Ingest
         id: ingest
-        run: python -m ingestion.run ${{ github.event_name == 'schedule' && '--if-incomplete' || '' }}
+        run: python -m ingestion.run ${{ github.event_name == 'schedule' && '--scheduled' || '' }}
       - name: Start the Databricks job
-        if: steps.ingest.outputs.landed == 'true'
+        if: ${{ !cancelled() && steps.ingest.outputs.landed == 'true' }}
         run: python -m ops.trigger_job
         env:
           DATABRICKS_JOB_ID: ${{ secrets.DATABRICKS_JOB_ID }}

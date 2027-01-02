@@ -21,7 +21,7 @@ def publish_report(logs: list) -> None:
                          f"| {error.replace('|', '/')} |")
             if call["status"] == "failed":
                 print(f"::warning title={call['source']} failed::{call['path']}: {error}")
-        if log.missing_price_days:
+        if log.missing_price_days and not log.ok:
             print("::error title=Prices missing from every source::"
                   + ", ".join(log.missing_price_days))
     landed = any(c["status"] == "ok" for log in logs for c in log.calls)
